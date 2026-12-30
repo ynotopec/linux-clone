@@ -67,9 +67,12 @@ class Clone(unittest.TestCase):
             c.select([self.disk], self.root['name'])
 
     def test_desktop_mounts(self):
-        c.check_mounts('/ 8:1\n/share 0:44\n/scratch 0:45\n/home/.snap 8:9', '8:1')
-        for path in ('/boot 8:3', '/usr 8:4', '/share 8:1', '/scratch-other 8:6'):
-            with self.assertRaises(ValueError):
+        listing = (f'/ 259:2\n/share 259:6\n/scratch 259:7\n/home/.snap 8:46\n'
+                   f'/var/cache/lxc/download 0:47\n/boot/efi 8:2')
+        c.check_mounts(listing, '259:2')
+        c.check_mounts('/share 259:2', '259:2')  # bind du système de fichiers racine : copié par rsync -x
+        for path in ('/boot 259:3', '/usr 259:4', '/etc/bind 259:5', '/var/lib/docker 8:48'):
+            with self.assertRaisesRegex(ValueError, 'non pris en charge'):
                 c.check_mounts(path, '8:1')
 
     def legacy(self):

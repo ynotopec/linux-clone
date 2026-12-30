@@ -124,15 +124,22 @@ def checked(name):
     return spec
 
 
+IGNORABLE = ('home', 'root', 'media', 'mnt', 'tmp', 'run', 'snap', 'proc', 'sys', 'dev',
+             'share', 'scratch', 'var/cache', 'var/log', 'var/tmp')
+
+
 def check_mounts(listing, source):
     for row in listing.splitlines():
-        path, dev = row.rsplit(None, 1)
-        if path in ('/share', '/scratch') and dev != source:
-            print(f'{path} : volume distinct, contenu exclu par rsync -x')
+        path, device = row.rsplit(None, 1)
+        if path in ('/', '/boot/efi'):
             continue
-        if path not in ('/', '/boot/efi') and path.split('/')[1] not in (
-                'proc', 'sys', 'dev', 'run', 'tmp', 'mnt', 'media', 'home', 'root', 'snap'):
-            raise ValueError(f'Montage source séparé non pris en charge : {path}')
+        parts = path.strip('/').split('/')
+        if device == source:
+            continue  # bind ou sous-arborescence du système de fichiers racine : géré par rsync -x
+        if parts[0] in IGNORABLE or '/'.join(parts[:2]) in IGNORABLE:
+            print(f'{path} : volume distinct hors arborescence clonée, ignoré')
+            continue
+        raise ValueError(f'Montage source non pris en charge : {path}')
 
 
 @contextmanager
