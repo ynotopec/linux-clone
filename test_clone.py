@@ -15,12 +15,26 @@ class Clone(unittest.TestCase):
         self.dst = Path(tmp.name) / 'dst'
         self.dst.mkdir()
         self.root = dict(name='/dev/sdb2', type='part', fstype='ext4', uuid='abcd-0001',
-                         partuuid='abcd', parttype='', mountpoints=[None], ro=False, size=2**34)
+                         partuuid='abcd', parttype='', model=None, serial=None, mountpoints=[None], ro=False, size=2**34)
         self.esp = dict(self.root, name='/dev/sdb1', parttype=c.ESP, fstype='vfat',
                         uuid='1234-ABCD', partuuid='eeee')
         self.disk = dict(self.root, name='/dev/sdb', type='disk', uuid=None, partuuid=None,
                          children=[self.root, self.esp], model='test', serial='test')
         self.spec = c.select([self.disk], '/dev/sdb2')
+
+    def test_inventory_labels(self):
+        import io
+        import json
+        self.root.update(partlabel='OS', label='OS_test')
+        with (patch.object(c, 'output', return_value=json.dumps({'blockdevices': [self.disk]})) as ls,
+              patch('sys.argv', ['clone-os.sh', 'list']), patch('sys.stdout', new_callable=io.StringIO) as out):
+            c.main()
+        columns = ls.call_args.args[-1].split(',')
+        self.assertIn('PARTLABEL', columns)
+        self.assertIn('LABEL', columns)
+        self.assertIn('[1] /dev/sdb2', out.getvalue())
+        self.assertIn('PARTLABEL="OS" LABEL="OS_test"', out.getvalue())
+        self.assertIn('PARTLABEL=— LABEL=—', out.getvalue())
 
     def add_luks(self):
         mapper = dict(self.root, type='crypt', name='/dev/mapper/data', uuid='cccc',

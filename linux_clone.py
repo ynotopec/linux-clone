@@ -37,7 +37,7 @@ def run(*args):
 
 def inventory():
     return json.loads(output('lsblk', '-Jbp', '-e', '7', '-o',
-        'NAME,TYPE,SIZE,FSTYPE,UUID,PARTTYPE,PARTUUID,MODEL,SERIAL,RO,MOUNTPOINTS,MAJ:MIN'))['blockdevices']
+        'NAME,TYPE,SIZE,FSTYPE,PARTLABEL,LABEL,UUID,PARTTYPE,PARTUUID,MODEL,SERIAL,RO,MOUNTPOINTS,MAJ:MIN'))['blockdevices']
 
 
 def flatten(nodes):
@@ -245,7 +245,7 @@ def execute(mode, name, dst):
     spec = checked(name)
     disk, root, esp, bios = spec
     print(f"Source : / → {name} ({root['size']/2**30:.1f} Gio) | disque : {disk['name']} "
-          f"{disk['model']!r} série {serial(disk)!r}\nUUID : {root['uuid']} | "
+          f"{disk['model']!r} série {serial(disk)!r}\n{labels(root)} | UUID : {root['uuid']} | "
           f"ESP : {esp['name'] if esp else 'non'} | BIOS : {bios}")
     if mode == 'check':
         print('Topologie compatible. Espace et contenu à contrôler avec plan.')
@@ -301,6 +301,13 @@ def execute(mode, name, dst):
     print('Copie terminée, cible démontée. Démarrage non testé.')
 
 
+def labels(node):
+    def display(key):
+        value = node.get(key)
+        return json.dumps(value, ensure_ascii=False) if value else '—'
+    return f"PARTLABEL={display('partlabel')} LABEL={display('label')}"
+
+
 def serial(n):
     value = n['serial'] or ''
     return value if len(value) <= 22 else value[:10] + '…' + value[-8:]
@@ -335,8 +342,9 @@ def main():
                 label = ' — '
                 if n['type'] == 'part' and n['fstype'] == 'ext4':
                     reason = f' · {exc}'
+            info = f"{n['model'] or '-'!r} {serial(n)!r}" if n['type'] == 'disk' else labels(n)
             print(f"{label} {n['name']:20} {n['size']/2**30:8.1f} Gio {n['fstype'] or '-':6} "
-                  f"{n['model'] or ''!r} {serial(n)!r} {mount_summary(n)}{reason}")
+                  f"{info} {mount_summary(n)}{reason}")
         if mode or not choices or not sys.stdin.isatty():
             if not choices:
                 print('Aucune partition candidate. Voir les motifs sur les lignes ext4.')
