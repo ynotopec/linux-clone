@@ -1,0 +1,123 @@
+import os
+import tempfile
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import patch
+import subprocess as sp
+import linux_clone as c
+
+
+class Clone(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dst = Path(tmp.name) / 'dst'
+        self.dst.mkdir()
+        self.root = dict(name='/dev/sdb2', type='part', fstype='ext4', uuid='abcd-0001',
+                         partuuid='abcd', parttype='', mountpoints=[None], ro=False, size=2**34)
+        self.esp = dict(self.root, name='/dev/sdb1', parttype=c.ESP, fstype='vfat',
+                        uuid='1234-ABCD', partuuid='eeee')
+        self.disk = dict(self.root, name='/dev/sdb', type='disk', uuid=None, partuuid=None,
+                         children=[self.root, self.esp], model='test', serial='test')
+        self.spec = c.select([self.disk], '/dev/sdb2')
+
+    def test_device(self):
+        for name in ('/dev/sdb', '/dev/sdb1', 'sdb2', '/dev/sdb2 -o rw'):
+            with self.assertRaises(ValueError):
+                c.select([self.disk], name)
+
+    def test_busy_sibling(self):
+        for path in ('/', '/boot/efi', '[SWAP]'):
+            self.esp['mountpoints'] = [path]
+            with self.assertRaisesRegex(ValueError, 'protégé'):
+                c.select([self.disk], self.root['name'])
+
+    def test_duplicate_uuid(self):
+        with self.assertRaisesRegex(ValueError, 'dupliqué'):
+            c.select([self.disk, dict(self.root, name='/dev/sdc')], self.root['name'])
+
+    def test_bios(self):
+        self.esp.update(parttype=c.BIOS, fstype=None)
+        spec = c.select([self.disk], self.root['name'])
+        self.assertEqual(spec[2:], (None, True))
+        self.assertNotIn('efi', c.fstab(self.root, None))
+
+    def test_ownership(self):
+        (self.dst / 'data').touch()
+        with self.assertRaises(ValueError):
+            c.owned(self.dst, 'id')
+        c.reset(self.dst / c.MARK, 'id')
+        c.owned(self.dst, 'id')
+        with self.assertRaises(ValueError):
+            c.owned(self.dst, 'another')
+
+    def test_rsync(self):
+        src = self.dst.parent / 'src'
+        for path in ('etc/ssh/ssh_host_rsa_key', 'etc/fstab', 'home/a', 'root/b', 'etc/machine-id', 'usr/file'):
+            (src / path).parent.mkdir(exist_ok=True, parents=True)
+            (src / path).write_text('test')
+        (self.dst / 'obsolete').touch()
+        args = c.sync_args(src, self.dst)
+        with patch.dict(os.environ, LC_ALL='C'):
+            c.preview(args, self.dst)
+        self.assertEqual(list(self.dst.iterdir()), [self.dst / 'obsolete'])
+        c.run(*args)
+        self.assertEqual([p.relative_to(self.dst).as_posix() for p in self.dst.rglob('*') if p.is_file()], ['usr/file'])
+        self.assertTrue((src / 'etc/machine-id').exists())
+
+    def test_verify_boot(self):
+        spec = (self.disk, self.root, None, True)
+        (self.dst / 'etc').mkdir()
+        (self.dst / 'etc/fstab').write_text(c.fstab(self.root, None))
+        (self.dst / 'boot/grub').mkdir(parents=True)
+        (self.dst / 'boot/grub/grub.cfg').write_text('vmlinuz-test ' + self.root['uuid'])
+        (self.dst / 'boot/vmlinuz-test').touch()
+        with self.assertRaises(ValueError):
+            c.verify(self.dst, spec)
+        (self.dst / 'boot/initrd.img-test').touch()
+        c.verify(self.dst, spec)
+
+    def test_capacity(self):
+        stats = 'Total transferred file size: 12 bytes\nNumber of created files: 1\nNumber of deleted files: 0'
+        with patch.object(c, 'output', return_value=stats), patch('os.statvfs') as stat:
+            stat.return_value.f_frsize = 4096
+            stat.return_value.f_bavail = 10
+            with self.assertRaisesRegex(ValueError, 'Espace'):
+                c.preview(['rsync', 'source', 'cible'], self.dst)
+            stat.return_value.f_bavail = 1000000
+            stat.return_value.f_favail = 0
+            with self.assertRaisesRegex(ValueError, 'Inodes'):
+                c.preview(['rsync', 'source', 'cible'], self.dst)
+
+    def test_cleanup_on_interrupt(self):
+        with patch.object(c, 'run') as command, self.assertRaises(KeyboardInterrupt):
+            with c.mounted('/dev', self.dst, 'bind'):
+                raise KeyboardInterrupt
+        command.assert_called_with('umount', str(self.dst))
+
+    def test_run_guards(self):
+        self.spec = (self.disk, self.root, None, False)
+        for scenario in ('cancel', 'changed', 'failed'):
+            calls = []
+            def cmd(*args):
+                calls.append(args[0])
+                if args[0] == 'rsync':
+                    raise sp.CalledProcessError(23, args)
+            answer = '' if scenario == 'cancel' else 'CLONER /dev/sdb2 d-0001'
+            with (patch.object(c, 'checked', side_effect=[self.spec, None if scenario == 'changed' else self.spec]),
+                  patch.object(c, 'mounted', return_value=nullcontext(self.dst)),
+                  patch.object(c, 'preview'), patch.object(c, 'run', side_effect=cmd),
+                  patch.object(c, 'configure') as cfg, patch('platform.machine', return_value='x86_64'),
+                  patch('shutil.which', return_value=True), patch.object(Path, 'glob', return_value=[True]),
+                  patch('sys.stdin.isatty', return_value=True), patch('sys.stdout.isatty', return_value=True),
+                  patch('builtins.input', return_value=answer),
+                  self.assertRaises(sp.CalledProcessError if scenario == 'failed' else ValueError)):
+                c.execute('run', '/dev/sdb2', self.dst)
+            cfg.assert_not_called()
+            self.assertEqual('rsync' in calls, scenario == 'failed')
+            self.assertEqual((self.dst / c.MARK).exists(), scenario == 'failed')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,10 +1,39 @@
 # linux-clone
 
-- **`main`** : `clone-os.sh`, script Bash historique de clonage Linux par rsync et réinstallation de GRUB en chroot, identique au commit `c955643`.
-- **[python](https://github.com/ynotopec/linux-clone/tree/python)** : réécriture Python avec sélection de la cible, simulation, contrôles et tests. Pour y passer : `git switch python`.
+Clone supervisé de la racine Linux courante vers une partition **dédiée et de confiance**. Version expérimentale : démarrage BIOS/UEFI non validé sur machine réelle. Le script historique est conservé dans Git au commit `5c086de` ; ne pas le lancer pour contourner un refus.
 
-## Attention avant utilisation du script historique
+## Utilisation
 
-Le script Bash ne propose **ni simulation ni validation du disque source**. Il modifie aussi le système hôte, utilise `rsync --delete`, écrase les 440 premiers octets du disque déduit et remplace les chargeurs de démarrage. Il contient également un téléchargement exécuté par `bash` sans vérification. Examiner le script avant utilisation et travailler sur des disques de test sauvegardés.
+```sh
+./clone-os.sh list                  # inventaire, sans écriture
+./clone-os.sh check /dev/sdb2       # topologie seulement
+sudo ./clone-os.sh                  # assistant numéroté, simulation par défaut
+sudo ./clone-os.sh plan /dev/sdb2   # contrôle ext4 et rsync à blanc
+sudo ./clone-os.sh run /dev/sdb2    # refait le plan, exige une confirmation écrite
+sudo ./clone-os.sh verify /dev/sdb2 # contrôle statique hors ligne
+```
 
-Les commandes `list`, `check`, `plan`, `run` et `verify` sont propres à la branche `python`. **Sur `main`, ces arguments sont ignorés et ne protègent pas contre un clonage réel.** Pour vérifier uniquement la syntaxe : `bash -n clone-os.sh`.
+Remplacer `/dev/sdb2` par la partition racine de destination, jamais le disque. Les numéros indiquent des candidats, pas une validation. `plan` et `verify` montent en lecture seule dans un espace privé ; `plan` peut être long. Le bilan rsync exclut les écritures ultérieures de GRUB et de l’initramfs. Marge minimale : 1 Gio et 1 024 inodes. Le contrôle ne garantit pas la place finale.
+
+## Conditions
+
+- Debian/Ubuntu x86-64, Python système ≥ 3.12, Bash, util-linux, e2fsprogs, rsync, coreutils, openssh-client, initramfs-tools et modules GRUB adaptés (`grub-pc-bin`, `grub-efi-amd64-bin`). Exécuter sur l’hôte, sans conteneur ni automontage concurrent.
+- Source `/` ext4 ou XFS sur partition directe. Pas de `/boot` séparé (sauf ESP), LVM, RAID, chiffrement actif ou sous-volumes Btrfs. Les montages supplémentaires hors emplacements ignorés bloquent le clonage. Arrêter les services en écriture et démonter leurs volumes avant le lancement : **copie à chaud sans snapshot**, pas de garantie de cohérence transactionnelle.
+- Autre disque GPT inactif, racine ext4 déjà formatée, ESP FAT et/ou partition BIOS Boot dédiée (≥ 1 Mio). **Aucun partitionnement ni formatage.** Racine et ESP vides au premier usage, puis marqueur `.linux-clone-id` associé à l’UUID racine. Un ancien clone non marqué est refusé. Ne jamais fabriquer de marqueur. L’ESP ne doit pas être partagée. Secure Boot non pris en charge.
+
+## Effets de `run`
+
+Après confirmation, rsync copie avec ACL, attributs et liens physiques et **supprime les fichiers surnuméraires non exclus**. Pas de copie des contenus de `/home`, `/root`, des répertoires temporaires ou des profils NetworkManager (liste complète : `EXCLUDE` dans `linux_clone.py`). Les exclusions peuvent conserver des données déjà présentes sur la cible. Les comptes, mots de passe système, nom d’hôte et autres secrets applicatifs peuvent être copiés. Prévoir la configuration des comptes et du réseau avant utilisation.
+
+`fstab` est remplacé par la racine et, si présente, l’ESP par UUID ; aucun swap ou montage additionnel repris. Identifiant machine réinitialisé pour le prochain démarrage, clés hôte SSH régénérées. Reconstruction des initramfs et de GRUB en chroot : BIOS écrit sur le disque parent si BIOS Boot existe, UEFI remplace le chemin amovible sans modifier la NVRAM. Aucun téléchargement ni nettoyage intentionnel de la source. Le chroot n’est pas une sandbox : le contenu de la cible et les hooks système doivent être fiables.
+
+**Sauvegarder le disque cible avant usage.** Pas de rollback. Sur échec ou interruption, le programme tente le démontage, renvoie un code non nul et peut laisser une copie partielle. Vérifier les montages et relancer `plan` avant une nouvelle tentative. `verify` contrôle fstab, références GRUB, présence du noyau, de l’initramfs et du fichier EFI le cas échéant ; il ne valide ni le code BIOS ni le démarrage. Tester sur disque jetable, source déconnectée, avant de compter sur le clone.
+
+## Tests sans privilèges
+
+```sh
+shellcheck clone-os.sh
+/usr/bin/python3 -B -m unittest -bv
+```
+
+Copie rsync réelle en répertoires temporaires ; périphériques, montages et erreurs simulés dans les tests unitaires. Aucun test de démarrage automatisé.

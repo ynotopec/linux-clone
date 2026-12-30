@@ -1,0 +1,333 @@
+"""Clonage supervisé Debian/Ubuntu, sans dépendance Python externe."""
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tempfile
+from contextlib import contextmanager, ExitStack
+from pathlib import Path
+
+ESP = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+BIOS = '21686148-6449-6e6f-744e-656564454649'
+MARK = '.linux-clone-id'
+EXCLUDE = ('dev/* proc/* sys/* run/* tmp/* var/tmp/* mnt/* media/* home/* root/* '
+           'boot/efi/* boot/grub/* boot/initrd.img-* etc/fstab etc/machine-id '
+           'var/lib/dbus/machine-id etc/ssh/ssh_host_* etc/NetworkManager/system-connections/* '
+           'var/log/journal/* var/lib/initramfs-tools/* var/lib/upower/history-* overlay/* '
+           'opt/teamviewer*/config/global.conf lost+found swapfile swap.img ' + MARK).split()
+
+
+def require(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def output(*args):
+    return sp.check_output(args, text=True).strip()
+
+
+def run(*args):
+    sp.run(args, check=True)
+
+
+def inventory():
+    return json.loads(output('lsblk', '-Jbp', '-e', '7', '-o',
+        'NAME,TYPE,SIZE,FSTYPE,UUID,PARTTYPE,PARTUUID,MODEL,SERIAL,RO,MOUNTPOINTS,MAJ:MIN'))['blockdevices']
+
+
+def flatten(nodes):
+    for node in nodes:
+        yield node
+        yield from flatten(node.get('children', []))
+
+
+def select(tree, name):
+    pairs = [(d, p) for d in tree for p in d.get('children', []) if p['name'] == name]
+    require(len(pairs) == 1, 'Sélectionner une partition physique directe /dev/…')
+    disk, root = pairs[0]
+    require(disk['type'] == 'disk' and root['type'] == 'part' and root['fstype'] == 'ext4',
+            'Destination : partition ext4 sur disque physique uniquement')
+    for n in flatten([disk]):
+        require(not n['ro'] and not any(n['mountpoints']) and n['type'] in ('disk', 'part'),
+                f"Disque protégé : {n['name']} monté, actif, complexe ou en lecture seule")
+    parts = disk['children']
+    efi = [p for p in parts if (p['parttype'] or '').lower() == ESP]
+    bios = [p for p in parts if (p['parttype'] or '').lower() == BIOS]
+    require(len(efi) <= 1 and len(bios) <= 1 and (efi or bios), 'GPT : ESP ou BIOS Boot requise')
+    require(root not in efi + bios, 'Partition de démarrage réservée')
+    if bios:
+        require(not bios[0]['fstype'] and bios[0]['size'] >= 1048576, 'BIOS Boot invalide')
+    if efi:
+        require(efi[0]['fstype'] == 'vfat', 'ESP non FAT')
+    for p in [root] + efi:
+        for key in ('uuid', 'partuuid'):
+            val = p[key]
+            require(re.fullmatch('[a-fA-F0-9-]+', val or '') and
+                    sum(n[key] == val for n in flatten(tree)) == 1, f'{key} absent ou dupliqué')
+    return disk, root, efi[0] if efi else None, bool(bios)
+
+
+def checked(name):
+    spec = select(inventory(), name)
+    disk, root, esp, bios = spec
+    host_mounts = set()
+    if os.geteuid() == 0:
+        host_mounts = {line.split()[2] for line in Path('/proc/1/mountinfo').read_text().splitlines()}
+    for n in flatten([disk]):
+        require(n['maj:min'] not in host_mounts, 'Disque monté sur l’hôte')
+        dev = Path(n['name'])
+        require(dev.is_block_device(), f'Périphérique absent : {dev}')
+        num = dev.stat().st_rdev
+        require(f'{os.major(num)}:{os.minor(num)}' == n['maj:min'] and
+                not any((Path('/sys/dev/block') / n['maj:min'] / 'holders').iterdir()),
+                f'Périphérique changé ou utilisé : {dev}')
+    source = output('findmnt', '-n', '-o', 'MAJ:MIN', '/')
+    require(any(n['maj:min'] == source and n['type'] == 'part' and '/' in n['mountpoints']
+                for n in flatten(inventory())), 'Source physique directe non identifiée')
+    require(all(n['maj:min'] != source for n in flatten([disk])), 'Disque source interdit')
+    require(output('findmnt', '-n', '-o', 'FSTYPE', '/') in ('ext4', 'xfs'),
+            'Racine source non prise en charge (ext4 ou XFS requis)')
+    paths = output('findmnt', '-rn', '-o', 'TARGET').splitlines()
+    for path in paths:
+        if path not in ('/', '/boot/efi') and path.split('/')[1] not in (
+                'proc', 'sys', 'dev', 'run', 'tmp', 'mnt', 'media', 'home', 'root', 'snap'):
+            raise ValueError(f'Montage source séparé non pris en charge : {path}')
+    return spec
+
+
+@contextmanager
+def mounted(device, path, options):
+    require(path.parent.resolve() == path.parent, 'Parent de montage ambigu')
+    path.mkdir(exist_ok=True)
+    require(path.resolve() == path and not path.is_mount(), f'Montage ambigu : {path}')
+    run('mount', '-i', '-o', options, device, str(path))
+    try:
+        if options != 'bind':
+            require(path.stat().st_dev == os.stat(device).st_rdev, 'Mauvais montage')
+        yield path
+    finally:
+        run('umount', str(path))
+
+
+def sync_args(src, dst):
+    return ['rsync', '-aHAXx', '--numeric-ids', '--delete-delay',
+            *('--exclude=/' + item for item in EXCLUDE), str(src).rstrip('/') + '/', str(dst) + '/']
+
+
+def preview(args, dst):
+    stats = output(*args[:-2], '--dry-run', '--stats', '--no-human-readable', *args[-2:])
+    def field(key):
+        return int(re.search('^' + key + r': (\d+)', stats, re.M)[1])
+    size = field('Total transferred file size')
+    count = field('Number of created files')
+    free = os.statvfs(dst)
+    print(f"Transfert : {size / 2**30:.2f} Gio | créations : {count} | suppressions : "
+          f"{field('Number of deleted files')} | libre : {free.f_bavail * free.f_frsize / 2**30:.2f} Gio")
+    require(free.f_bavail * free.f_frsize >= size + 2**30, 'Espace insuffisant (marge 1 Gio)')
+    require(free.f_favail >= count + 1024, 'Inodes insuffisants')
+
+
+def fstab(root, esp):
+    text = f"UUID={root['uuid']} / ext4 defaults 0 1\n"
+    if esp:
+        text += f"UUID={esp['uuid']} /boot/efi vfat umask=0077 0 2\n"
+    return text
+
+
+def reset(path, text):
+    path.unlink(missing_ok=True)
+    with path.open('x') as stream:
+        stream.write(text)
+
+
+def configure(dst, spec):
+    disk, root, esp, bios = spec
+    for rel in ('etc', 'boot', 'var', 'var/lib', 'etc/ssh', 'var/lib/dbus',
+                'etc/initramfs-tools', 'etc/initramfs-tools/conf.d', 'etc/default',
+                'etc/default/grub.d', 'home', 'root'):
+        p = dst / rel
+        require(not p.is_symlink(), f'Lien inattendu : {p}')
+        p.mkdir(exist_ok=True)
+    (dst / 'root').chmod(0o700)
+    for old in (dst / 'boot').glob('initrd.img-*'):
+        old.unlink()
+    reset(dst / 'etc/fstab', fstab(root, esp))
+    reset(dst / 'etc/machine-id', '')
+    dbus = dst / 'var/lib/dbus/machine-id'
+    dbus.unlink(missing_ok=True)
+    dbus.symlink_to('/etc/machine-id')
+    for key in (dst / 'etc/ssh').glob('ssh_host_*'):
+        key.unlink()
+    reset(dst / 'etc/initramfs-tools/conf.d/resume', 'RESUME=none\n')
+    reset(dst / 'etc/default/grub.d/99-linux-clone.cfg', 'GRUB_DISABLE_OS_PROBER=true\n')
+    with ExitStack() as stack:
+        if esp:
+            stack.enter_context(mounted(esp['name'], dst / 'boot/efi', 'rw,umask=0077'))
+        for d in ('dev', 'proc', 'sys'):
+            stack.enter_context(mounted('/' + d, dst / d, 'bind'))
+        def inside(*cmd):
+            run('chroot', str(dst), *cmd)
+        inside('ssh-keygen', '-A')
+        inside('update-initramfs', '-c', '-k', 'all')
+        if bios:
+            inside('grub-install', '--target=i386-pc', '--recheck', disk['name'])
+        if esp:
+            inside('grub-install', '--target=x86_64-efi', '--efi-directory=/boot/efi',
+                   '--no-nvram', '--removable', '--recheck')
+        inside('update-grub')
+        inside('grub-script-check', '/boot/grub/grub.cfg')
+
+
+def verify(dst, spec):
+    _, root, esp, _ = spec
+    for rel in ('etc', 'etc/fstab', 'boot', 'boot/grub', 'boot/grub/grub.cfg'):
+        require(not (dst / rel).is_symlink(), 'Lien inattendu : ' + rel)
+    require((dst / 'etc/fstab').read_text() == fstab(root, esp), 'fstab inattendu')
+    cfg = (dst / 'boot/grub/grub.cfg').read_text()
+    require(root['uuid'] in cfg and any(k.is_file() and k.name in cfg and
+            (k.parent / k.name.replace('vmlinuz-', 'initrd.img-')).is_file()
+            for k in (dst / 'boot').glob('vmlinuz-*')), 'GRUB, noyau ou initramfs absent')
+    if esp:
+        with mounted(esp['name'], dst / 'boot/efi', 'ro') as fat:
+            require((fat / 'EFI/BOOT/BOOTX64.EFI').is_file(), 'Chargeur EFI absent')
+
+
+def owned(dst, uid):
+    marker = dst / MARK
+    if marker.exists():
+        require(not marker.is_symlink() and marker.is_file() and marker.read_text() == uid,
+                'Marqueur de destination invalide')
+    else:
+        require(all(p.name == 'lost+found' and p.is_dir() and not p.is_symlink()
+                    for p in dst.iterdir()), 'Destination non vide et non gérée par linux-clone')
+
+
+def execute(mode, name, dst):
+    spec = checked(name)
+    disk, root, esp, bios = spec
+    print(f"Source : / → {name} ({root['size']/2**30:.1f} Gio) | disque : {disk['name']} "
+          f"{disk['model']!r} série {disk['serial']!r}\nUUID : {root['uuid']} | "
+          f"ESP : {esp['name'] if esp else 'non'} | BIOS : {bios}")
+    if mode == 'check':
+        print('Topologie compatible. Espace et contenu à contrôler avec plan.')
+        return
+    print('Contrôle ext4 en lecture seule…', flush=True)
+    run('e2fsck', '-fn', name)
+    args = sync_args('/', dst)
+    with mounted(name, dst, 'ro,noload,nodev,nosuid,noexec'):
+        owned(dst, root['uuid'])
+        if mode == 'verify':
+            verify(dst, spec)
+            print('Contrôles statiques réussis. Démarrage non testé.')
+            return
+        if esp:
+            with mounted(esp['name'], dst.parent / 'esp', 'ro') as fat:
+                owned(fat, root['uuid'])
+                require(shutil.disk_usage(fat).free >= 32 * 2**20, 'ESP trop pleine')
+        print('Simulation rsync…' if mode == 'plan' else '[1/4] Simulation rsync…', flush=True)
+        preview(args, dst)
+    if mode == 'plan':
+        return
+    require(platform.machine() == 'x86_64', 'Installation GRUB réservée à x86_64')
+    require(any(Path('/boot').glob('vmlinuz-*')), 'Aucun noyau dans /boot')
+    require(not Path('/etc/crypttab').exists() or not any(
+        line.strip() and not line.lstrip().startswith('#')
+        for line in Path('/etc/crypttab').read_text().splitlines()), 'crypttab actif non pris en charge')
+    for tool in ('ssh-keygen', 'grub-install', 'grub-script-check', 'update-grub', 'update-initramfs', 'chroot'):
+        require(shutil.which(tool), 'Outil manquant : ' + tool)
+    for target, enabled in [('x86_64-efi', esp), ('i386-pc', bios)]:
+        require(not enabled or Path('/usr/lib/grub', target, 'modinfo.sh').is_file(),
+                'Modules GRUB absents : ' + target)
+    require(sys.stdin.isatty() and sys.stdout.isatty(), 'Terminal interactif requis')
+    print('ATTENTION : suppressions sur la cible et remplacement du démarrage.\n'
+          'Copie à chaud non atomique : arrêter les services en écriture. /home et /root exclus.\n'
+          'Utiliser uniquement des volumes de confiance. Entrée pour annuler.')
+    phrase = 'CLONER ' + name + ' ' + root['uuid'][-6:]
+    require(input(f'Confirmer par « {phrase} » : ') == phrase, 'Annulé')
+    require(checked(name) == spec, 'Inventaire modifié, relancer')
+    with mounted(name, dst, 'rw'):
+        owned(dst, root['uuid'])
+        reset(dst / MARK, root['uuid'])
+        if esp:
+            with mounted(esp['name'], dst.parent / 'esp', 'rw,umask=0077') as fat:
+                owned(fat, root['uuid'])
+                reset(fat / MARK, root['uuid'])
+        print('[2/4] Copie…', flush=True)
+        run(*args[:-2], '--info=progress2', *args[-2:])
+        print('[3/4] Identité, fstab, initramfs et GRUB…', flush=True)
+        configure(dst, spec)
+        print('[4/4] Vérification…', flush=True)
+        verify(dst, spec)
+        run('sync', '-f', str(dst))
+    print('Copie terminée, cible démontée. Démarrage non testé.')
+
+
+def mount_summary(n):
+    paths = sorted(filter(None, n['mountpoints']), key=len)
+    if not paths:
+        return 'non monté'
+    return repr(paths[0]) + (f' (+{len(paths)-1})' if len(paths) > 1 else '')
+
+
+def main():
+    os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', nargs='?', choices=['list', 'check', 'plan', 'run', 'verify'])
+    parser.add_argument('partition', nargs='?', help='/dev/sdXY ou /dev/nvme…pN')
+    opt = parser.parse_args()
+    mode, name = opt.mode, opt.partition
+    if mode in (None, 'list'):
+        tree = inventory()
+        choices = []
+        for n in flatten(tree):
+            if n['type'] not in ('disk', 'part'):
+                continue
+            try:
+                select(tree, n['name'])
+                choices.append(n['name'])
+                label = f'[{len(choices)}]'
+            except ValueError:
+                label = ' — '
+            print(f"{label} {n['name']:20} {n['size']/2**30:8.1f} Gio {n['fstype'] or '-':6} "
+                  f"{n['model'] or ''!r} {n['serial'] or ''!r} {mount_summary(n)}")
+        if mode or not choices or not sys.stdin.isatty():
+            if not choices:
+                print('Aucune partition candidate. Disques actifs exclus.')
+            return
+        index = input('Destination (numéro, Entrée = quitter) : ')
+        if not index:
+            return
+        require(index.isdecimal() and 1 <= int(index) <= len(choices), 'Numéro invalide')
+        name = choices[int(index)-1]
+        mode = input('Action [plan] / check / run / verify : ') or 'plan'
+        require(mode in ('check', 'plan', 'run', 'verify'), 'Action inconnue')
+    require(name, 'Partition requise')
+    if mode == 'check':
+        execute(mode, name, None)
+        return
+    require(os.geteuid() == 0, 'Relancer avec sudo')
+    require(os.path.samefile('/proc/self/ns/mnt', '/proc/1/ns/mnt'), 'Lancer depuis l’espace de montage de l’hôte')
+    require(hasattr(os, 'unshare'), 'Python 3.12+ requis pour isoler les montages')
+    os.unshare(os.CLONE_NEWNS)
+    run('mount', '--make-rprivate', '/')
+    # Never recursively delete a mountpoint, even after an unsuccessful umount.
+    work = Path(tempfile.mkdtemp(prefix='linux-clone-', dir='/run'))
+    try:
+        execute(mode, name, work / 'root')
+    finally:
+        for p in [work / 'esp', work / 'root', work]:
+            if p.exists():
+                p.rmdir()
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        main()
+    except (ValueError, OSError, sp.CalledProcessError, EOFError, KeyboardInterrupt) as exc:
+        sys.exit(f'Arrêt : {exc or "interruption"}. Aucun succès présumé.')
