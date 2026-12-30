@@ -1,5 +1,6 @@
 """Clonage supervisé Debian/Ubuntu, sans dépendance Python externe."""
 import argparse
+from datetime import date, datetime
 import json
 import os
 import platform
@@ -231,14 +232,70 @@ def verify(dst, spec):
             require((fat / 'EFI/BOOT/BOOTX64.EFI').is_file(), 'Chargeur EFI absent')
 
 
-def owned(dst, uid):
+def legacy_label(root):
+    match = re.fullmatch(r'OS([0-9]{6})_([0-9a-f]{3})', root.get('label') or '')
+    if not match or root.get('partlabel') != 'OS' or match[2] != root['uuid'][:3]:
+        return False
+    try:
+        datetime.strptime(match[1], '%y%m%d')
+    except ValueError:
+        return False
+    return True
+
+
+def legacy_fstab(dst, root, esp):
+    table = dst / 'etc/fstab'
+    require(table.resolve() == table and table.is_file() and table.stat().st_size < 1048576,
+            'fstab du clone absent ou ambigu')
+    rows = [line.partition('#')[0].split() for line in table.read_text().splitlines()]
+    for path, part in [('/', root), ('/boot/efi', esp)]:
+        if not part:
+            continue
+        refs = [row[0].strip('"') for row in rows if len(row) >= 3 and row[1] == path]
+        allowed = {f"UUID={part['uuid']}", f"PARTUUID={part['partuuid']}",
+                   f"/dev/disk/by-uuid/{part['uuid']}", f"/dev/disk/by-partuuid/{part['partuuid']}"}
+        require(len(refs) == 1 and refs[0] in allowed,
+                f'Ancien clone : fstab doit identifier {path} par son UUID ou PARTUUID cible')
+    require(not any(len(row) > 1 and row[1] == '/boot' for row in rows),
+            'Ancien clone avec /boot séparé non pris en charge')
+
+
+def legacy_esp(fat):
+    # The Bash script archived EFI/BOOT under old-YYYY-MM before reinstalling GRUB.
+    for entry in fat.iterdir():
+        require(entry.is_dir() and not entry.is_symlink() and
+                (entry.name.upper() == 'EFI' or re.fullmatch(r'old-[0-9]{4}-[0-9]{2}', entry.name)),
+                'ESP non dédiée ou inconnue : reprise refusée')
+        if entry.name.upper() == 'EFI':
+            require(all(p.name.upper() == 'BOOT' and p.is_dir() and not p.is_symlink()
+                        for p in entry.iterdir()), 'ESP partagée : reprise refusée')
+
+
+def owned(dst, uid, legacy_check=None):
     marker = dst / MARK
-    if marker.exists():
+    if marker.exists() or marker.is_symlink():
         require(not marker.is_symlink() and marker.is_file() and marker.read_text() == uid,
                 'Marqueur de destination invalide')
-    else:
-        require(all(p.name == 'lost+found' and p.is_dir() and not p.is_symlink()
-                    for p in dst.iterdir()), 'Destination non vide et non gérée par linux-clone')
+        return 'managed'
+    if all(p.name == 'lost+found' and p.is_dir() and not p.is_symlink() for p in dst.iterdir()):
+        return 'empty'
+    require(legacy_check is not None, 'Destination non vide et non gérée par linux-clone')
+    legacy_check(dst)
+    return 'legacy'
+
+
+def inspect_target(dst, spec, esp_path):
+    _, root, esp, _ = spec
+    uid = root['uuid']
+    def validate(path):
+        legacy_fstab(path, root, esp)
+    state = owned(dst, uid, validate if legacy_label(root) else None)
+    esp_state = None
+    if esp:
+        with mounted(esp['name'], esp_path, 'ro') as fat:
+            esp_state = owned(fat, uid, legacy_esp if state == 'legacy' else None)
+            require(shutil.disk_usage(fat).free >= 32 * 2**20, 'ESP trop pleine')
+    return state, esp_state
 
 
 def execute(mode, name, dst):
@@ -254,15 +311,18 @@ def execute(mode, name, dst):
     run('e2fsck', '-fn', name)
     args = sync_args('/', dst)
     with mounted(name, dst, 'ro,noload,nodev,nosuid,noexec'):
-        owned(dst, root['uuid'])
         if mode == 'verify':
+            owned(dst, root['uuid'])
             verify(dst, spec)
             print('Contrôles statiques réussis. Démarrage non testé.')
             return
-        if esp:
-            with mounted(esp['name'], dst.parent / 'esp', 'ro') as fat:
-                owned(fat, root['uuid'])
-                require(shutil.disk_usage(fat).free >= 32 * 2**20, 'ESP trop pleine')
+        states = inspect_target(dst, spec, dst.parent / 'esp')
+        state = states[0]
+        print({'legacy': 'Reprise d’un ancien clone Bash : fstab et amorçage seront remplacés.',
+               'managed': 'Mise à jour du clone existant.', 'empty': 'Nouveau clone.'}[state])
+        new_label = date.today().strftime('OS%y%m%d_') + root['uuid'][:3] if legacy_label(root) else None
+        if new_label:
+            print('LABEL après vérification : ' + new_label)
         print('Simulation rsync…' if mode == 'plan' else '[1/4] Simulation rsync…', flush=True)
         preview(args, dst)
     if mode == 'plan':
@@ -281,16 +341,21 @@ def execute(mode, name, dst):
     print('ATTENTION : suppressions sur la cible et remplacement du démarrage.\n'
           'Copie à chaud non atomique : arrêter les services en écriture. /home et /root exclus.\n'
           'Utiliser uniquement des volumes de confiance. Entrée pour annuler.')
-    phrase = 'CLONER ' + name + ' ' + root['uuid'][-6:]
+    if new_label:
+        require(shutil.which('e2label'), 'Outil manquant : e2label')
+    verb = {'legacy': 'ADOPTER', 'managed': 'ACTUALISER', 'empty': 'CLONER'}[state]
+    phrase = f"{verb} {name} {root['uuid'][-6:]}"
     require(input(f'Confirmer par « {phrase} » : ') == phrase, 'Annulé')
     require(checked(name) == spec, 'Inventaire modifié, relancer')
     with mounted(name, dst, 'rw'):
-        owned(dst, root['uuid'])
-        reset(dst / MARK, root['uuid'])
-        if esp:
+        require(inspect_target(dst, spec, dst.parent / 'esp') == states, 'Cible modifiée depuis le plan')
+        if esp and states[1] != 'managed':
             with mounted(esp['name'], dst.parent / 'esp', 'rw,umask=0077') as fat:
-                owned(fat, root['uuid'])
+                require(owned(fat, root['uuid'], legacy_esp if state == 'legacy' else None) == states[1],
+                        'ESP modifiée depuis le plan')
                 reset(fat / MARK, root['uuid'])
+        if state != 'managed':
+            reset(dst / MARK, root['uuid'])
         print('[2/4] Copie…', flush=True)
         run(*args[:-2], '--info=progress2', *args[-2:])
         print('[3/4] Identité, fstab, initramfs et GRUB…', flush=True)
@@ -298,6 +363,10 @@ def execute(mode, name, dst):
         print('[4/4] Vérification…', flush=True)
         verify(dst, spec)
         run('sync', '-f', str(dst))
+    if new_label and new_label != root['label']:
+        require(checked(name) == spec, 'Cible modifiée, étiquette non actualisée')
+        run('e2label', name, new_label)
+        require(output('e2label', name) == new_label, 'Étiquette non confirmée')
     print('Copie terminée, cible démontée. Démarrage non testé.')
 
 

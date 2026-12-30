@@ -72,6 +72,72 @@ class Clone(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.check_mounts(path, '8:1')
 
+    def legacy(self):
+        self.root.update(partlabel='OS', label='OS250925_abc')
+        (self.dst / 'etc').mkdir()
+        (self.dst / 'etc/fstab').write_text(c.fstab(self.root, self.esp))
+        fat = self.dst.parent / 'efi'
+        (fat / 'EFI/BOOT').mkdir(parents=True)
+        (fat / 'old-2025-09').mkdir()
+        return fat
+
+    def test_legacy_proof(self):
+        fat = self.legacy()
+        with patch.object(c, 'mounted', return_value=nullcontext(fat)):
+            self.assertEqual(c.inspect_target(self.dst, self.spec, fat), ('legacy', 'legacy'))
+            (fat / 'EFI/Microsoft').mkdir()
+            with self.assertRaisesRegex(ValueError, 'partagée'):
+                c.inspect_target(self.dst, self.spec, fat)
+        for field, value in [('partlabel', 'DATA'), ('label', 'OS250925_def'), ('label', 'OS251332_abc')]:
+            self.assertFalse(c.legacy_label(dict(self.root, **{field: value})))
+        for part in (self.root, self.esp):
+            (self.dst / 'etc/fstab').write_text(c.fstab(self.root, self.esp).replace(part['uuid'], 'bad'))
+            with self.assertRaisesRegex(ValueError, 'fstab'):
+                c.inspect_target(self.dst, self.spec, fat)
+
+    def test_legacy_update(self):
+        fat = self.legacy()
+        src = self.dst.parent / 'source'
+        (src / 'etc').mkdir(parents=True)
+        (src / 'etc/new').write_text('first')
+        (self.dst / 'stale').touch()
+        actions = []
+        def command(*args):
+            actions.append(args[0])
+            if args[0] == 'rsync':
+                sp.run(args, check=True, stdout=sp.DEVNULL)
+            if args[0] == 'e2label':
+                self.root['label'] = args[-1]
+        def mount(device, *args):
+            return nullcontext(fat if device == self.esp['name'] else self.dst)
+        real_output = c.output
+        def output(*args):
+            return self.root['label'] if args[0] == 'e2label' else real_output(*args)
+        args = c.sync_args(src, self.dst)
+        with (patch.dict(os.environ, LC_ALL='C'), patch.object(c, 'checked', return_value=self.spec),
+              patch.object(c, 'mounted', side_effect=mount), patch.object(c, 'sync_args', return_value=args),
+              patch.object(c, 'run', side_effect=command), patch.object(c, 'output', side_effect=output),
+              patch.object(c, 'configure'), patch.object(c, 'verify', side_effect=lambda *a: actions.append('verify')),
+              patch('platform.machine', return_value='x86_64'), patch('shutil.which', return_value=True),
+              patch.object(Path, 'glob', return_value=[True]), patch.object(Path, 'is_file', return_value=True),
+              patch('sys.stdin.isatty', return_value=True), patch('sys.stdout.isatty', return_value=True),
+              patch('builtins.input', side_effect=['', 'ADOPTER /dev/sdb2 d-0001', 'ACTUALISER /dev/sdb2 d-0001'])):
+            c.execute('plan', '/dev/sdb2', self.dst)
+            with self.assertRaisesRegex(ValueError, 'Annulé'):
+                c.execute('run', '/dev/sdb2', self.dst)
+            self.assertTrue((self.dst / 'stale').exists())
+            for path in (fat, self.dst):
+                self.assertFalse((path / c.MARK).exists())
+            c.execute('run', '/dev/sdb2', self.dst)
+            self.assertFalse((self.dst / 'stale').exists())
+            self.assertEqual((self.dst / 'etc/new').read_text(), 'first')
+            self.assertLess(actions.index('verify'), actions.index('e2label'))
+            (src / 'etc/new').write_text('second')
+            c.execute('run', '/dev/sdb2', self.dst)
+            self.assertEqual((self.dst / 'etc/new').read_text(), 'second')
+            for path in (fat, self.dst):
+                self.assertEqual((path / c.MARK).read_text(), self.root['uuid'])
+
     def test_device(self):
         for name in ('/dev/sdb', '/dev/sdb1', 'sdb2', '/dev/sdb2 -o rw'):
             with self.assertRaises(ValueError):

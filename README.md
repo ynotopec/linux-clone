@@ -21,7 +21,17 @@ Remplacer `/dev/sdb2` par la partition racine de destination, jamais le disque. 
 - Source `/` ext4 ou XFS sur partition directe. Pas de `/boot` séparé (sauf ESP), LVM, RAID, chiffrement actif ou sous-volumes Btrfs. Les montages supplémentaires hors emplacements ignorés bloquent le clonage. Arrêter les services en écriture et démonter leurs volumes avant le lancement : **copie à chaud sans snapshot**, pas de garantie de cohérence transactionnelle.
 - `/share` et `/scratch` sur des systèmes de fichiers distincts de `/` sont ignorés par `rsync -x`, sans reprise dans le fstab. Un bind de la racine à ces emplacements reste refusé.
 - En UEFI seul, une autre partition LUKS peut rester ouverte avec un unique mapping `crypt` sans descendant, non monté ou monté sous `/media/`, `/mnt/` ou `/run/media/`. Le programme ne le ferme pas. En présence de BIOS Boot, le disque entier doit être inactif. Les entrées actives de `/etc/crypttab` restent incompatibles avec `run`.
-- Autre disque GPT inactif (sauf exception ci-dessus), racine ext4 déjà formatée, ESP FAT et/ou partition BIOS Boot dédiée (≥ 1 Mio). **Aucun partitionnement ni formatage.** Racine et ESP vides au premier usage, puis marqueur `.linux-clone-id` associé à l’UUID racine. Un ancien clone non marqué est refusé. Ne jamais fabriquer de marqueur. L’ESP ne doit pas être partagée. Secure Boot non pris en charge.
+- Autre disque GPT inactif (sauf exception ci-dessus), racine ext4 déjà formatée, ESP FAT et/ou partition BIOS Boot dédiée (≥ 1 Mio). **Aucun partitionnement ni formatage.** Racine et ESP vides au premier usage, puis marqueur `.linux-clone-id` associé à l’UUID racine. Un ancien clone Bash non marqué peut être repris sous les conditions ci-dessous. Ne jamais fabriquer de marqueur. L’ESP ne doit pas être partagée. Secure Boot non pris en charge.
+
+## Actualiser un clone sans reformater
+
+Sur la branche `python`, commencer par `sudo ./clone-os.sh plan /dev/sdb2` (adapter la partition). Le plan ne crée aucun marqueur. `sudo ./clone-os.sh run /dev/sdb2` refait ces contrôles puis demande une phrase exacte :
+
+- `ADOPTER` pour reprendre un clone Bash non vide : `PARTLABEL=OS`, label `OSyymmdd_xxx` avec date valide et début de l’UUID, `etc/fstab` du clone identifiant sa racine et, si présente, sa propre ESP par UUID ou PARTUUID. Pas de `/boot` séparé. Sur une ESP non marquée, seuls `EFI/BOOT` et les répertoires historiques `old-YYYY-MM` sont admis. Sauvegarder la cible et vérifier qu’elle est bien dédiée : ces indices ne prouvent pas la provenance du clone.
+- `ACTUALISER` pour une cible déjà marquée. Les marqueurs lient les volumes à la racine, pas au succès de la dernière copie. Après un échec, vérifier le plan avant de réessayer.
+- `CLONER` pour une nouvelle racine vide.
+
+La reprise est un **miroir avec suppressions**, pas une fusion ni une sauvegarde versionnée. Les fichiers exclus restent exclus. UUID, PARTUUID et PARTLABEL sont conservés. Si le label respecte la convention historique OS, seule sa date est actualisée après vérification et démontage. `verify` attend le format géré par Python après la première reprise. Ne pas utiliser les commandes de cette section sur `main`.
 
 ## Effets de `run`
 
