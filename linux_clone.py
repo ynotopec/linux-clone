@@ -46,18 +46,44 @@ def flatten(nodes):
         yield from flatten(node.get('children', []))
 
 
+def data_mapper(part, bios):
+    children = part.get('children', [])
+    if (bios or part['type'] != 'part' or part['fstype'] != 'crypto_LUKS'
+            or len(children) != 1 or children[0]['type'] != 'crypt' or children[0].get('children')):
+        return None
+    mapper = children[0]
+    if any(p and not p.startswith(('/media/', '/mnt/', '/run/media/')) for p in mapper['mountpoints']):
+        return None
+    return mapper
+
+
+def holders(node):
+    directory = Path('/sys/dev/block') / node['maj:min'] / 'holders'
+    return {(entry / 'dev').read_text().strip() for entry in directory.iterdir()}
+
+
+def check_holders(node, bios):
+    mapper = data_mapper(node, bios)
+    expected = {mapper['maj:min']} if mapper else set()
+    require(holders(node) == expected, f"Utilisation inattendue : {node['name']}")
+
+
 def select(tree, name):
     pairs = [(d, p) for d in tree for p in d.get('children', []) if p['name'] == name]
     require(len(pairs) == 1, 'Sélectionner une partition physique directe /dev/…')
     disk, root = pairs[0]
     require(disk['type'] == 'disk' and root['type'] == 'part' and root['fstype'] == 'ext4',
             'Destination : partition ext4 sur disque physique uniquement')
-    for n in flatten([disk]):
-        require(not n['ro'] and not any(n['mountpoints']) and n['type'] in ('disk', 'part'),
-                f"Disque protégé : {n['name']} monté, actif, complexe ou en lecture seule")
     parts = disk['children']
     efi = [p for p in parts if (p['parttype'] or '').lower() == ESP]
     bios = [p for p in parts if (p['parttype'] or '').lower() == BIOS]
+    for n in [disk, *parts]:
+        require(not n['ro'] and not any(n['mountpoints']) and n['type'] in ('disk', 'part'),
+                f"Disque protégé : {n['name']} monté, actif, complexe ou en lecture seule")
+        if n is not disk and n.get('children'):
+            require(data_mapper(n, bios) and n not in efi + bios,
+                    f"Disque protégé : {n['name']} → {n['children'][0]['name']} actif "
+                    + ('(GRUB BIOS écrit sur le disque entier)' if bios else '(usage non isolé)'))
     require(len(efi) <= 1 and len(bios) <= 1 and (efi or bios), 'GPT : ESP ou BIOS Boot requise')
     require(root not in efi + bios, 'Partition de démarrage réservée')
     if bios:
@@ -79,12 +105,13 @@ def checked(name):
     if os.geteuid() == 0:
         host_mounts = {line.split()[2] for line in Path('/proc/1/mountinfo').read_text().splitlines()}
     for n in flatten([disk]):
-        require(n['maj:min'] not in host_mounts, 'Disque monté sur l’hôte')
+        if n['type'] != 'crypt':  # select() already restricted crypt to isolated UEFI siblings
+            require(n['maj:min'] not in host_mounts, f"{n['name']} monté sur l’hôte")
         dev = Path(n['name'])
         require(dev.is_block_device(), f'Périphérique absent : {dev}')
         num = dev.stat().st_rdev
-        require(f'{os.major(num)}:{os.minor(num)}' == n['maj:min'] and
-                not any((Path('/sys/dev/block') / n['maj:min'] / 'holders').iterdir()),
+        check_holders(n, bios)
+        require(f'{os.major(num)}:{os.minor(num)}' == n['maj:min'],
                 f'Périphérique changé ou utilisé : {dev}')
     source = output('findmnt', '-n', '-o', 'MAJ:MIN', '/')
     require(any(n['maj:min'] == source and n['type'] == 'part' and '/' in n['mountpoints']
@@ -92,12 +119,19 @@ def checked(name):
     require(all(n['maj:min'] != source for n in flatten([disk])), 'Disque source interdit')
     require(output('findmnt', '-n', '-o', 'FSTYPE', '/') in ('ext4', 'xfs'),
             'Racine source non prise en charge (ext4 ou XFS requis)')
-    paths = output('findmnt', '-rn', '-o', 'TARGET').splitlines()
-    for path in paths:
+    check_mounts(output('findmnt', '-rn', '-o', 'TARGET,MAJ:MIN'), source)
+    return spec
+
+
+def check_mounts(listing, source):
+    for row in listing.splitlines():
+        path, dev = row.rsplit(None, 1)
+        if path in ('/share', '/scratch') and dev != source:
+            print(f'{path} : volume distinct, contenu exclu par rsync -x')
+            continue
         if path not in ('/', '/boot/efi') and path.split('/')[1] not in (
                 'proc', 'sys', 'dev', 'run', 'tmp', 'mnt', 'media', 'home', 'root', 'snap'):
             raise ValueError(f'Montage source séparé non pris en charge : {path}')
-    return spec
 
 
 @contextmanager
@@ -211,7 +245,7 @@ def execute(mode, name, dst):
     spec = checked(name)
     disk, root, esp, bios = spec
     print(f"Source : / → {name} ({root['size']/2**30:.1f} Gio) | disque : {disk['name']} "
-          f"{disk['model']!r} série {disk['serial']!r}\nUUID : {root['uuid']} | "
+          f"{disk['model']!r} série {serial(disk)!r}\nUUID : {root['uuid']} | "
           f"ESP : {esp['name'] if esp else 'non'} | BIOS : {bios}")
     if mode == 'check':
         print('Topologie compatible. Espace et contenu à contrôler avec plan.')
@@ -267,6 +301,11 @@ def execute(mode, name, dst):
     print('Copie terminée, cible démontée. Démarrage non testé.')
 
 
+def serial(n):
+    value = n['serial'] or ''
+    return value if len(value) <= 22 else value[:10] + '…' + value[-8:]
+
+
 def mount_summary(n):
     paths = sorted(filter(None, n['mountpoints']), key=len)
     if not paths:
@@ -285,19 +324,22 @@ def main():
         tree = inventory()
         choices = []
         for n in flatten(tree):
-            if n['type'] not in ('disk', 'part'):
+            if n['type'] not in ('disk', 'part', 'crypt'):
                 continue
+            reason = ''
             try:
                 select(tree, n['name'])
                 choices.append(n['name'])
                 label = f'[{len(choices)}]'
-            except ValueError:
+            except ValueError as exc:
                 label = ' — '
+                if n['type'] == 'part' and n['fstype'] == 'ext4':
+                    reason = f' · {exc}'
             print(f"{label} {n['name']:20} {n['size']/2**30:8.1f} Gio {n['fstype'] or '-':6} "
-                  f"{n['model'] or ''!r} {n['serial'] or ''!r} {mount_summary(n)}")
+                  f"{n['model'] or ''!r} {serial(n)!r} {mount_summary(n)}{reason}")
         if mode or not choices or not sys.stdin.isatty():
             if not choices:
-                print('Aucune partition candidate. Disques actifs exclus.')
+                print('Aucune partition candidate. Voir les motifs sur les lignes ext4.')
             return
         index = input('Destination (numéro, Entrée = quitter) : ')
         if not index:

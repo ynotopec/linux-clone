@@ -22,6 +22,42 @@ class Clone(unittest.TestCase):
                          children=[self.root, self.esp], model='test', serial='test')
         self.spec = c.select([self.disk], '/dev/sdb2')
 
+    def add_luks(self):
+        mapper = dict(self.root, type='crypt', name='/dev/mapper/data', uuid='cccc',
+                      partuuid=None, **{'maj:min': '253:0'})
+        sibling = dict(self.root, name='/dev/sdb5', fstype='crypto_LUKS', uuid='bbbb',
+                       partuuid='ffff', children=[mapper])
+        self.disk['children'].append(sibling)
+        return sibling, mapper
+
+    def test_uefi_data_mapper(self):
+        sibling, mapper = self.add_luks()
+        for path in (None, '/media/user/data'):
+            mapper['mountpoints'] = [path]
+            self.assertEqual(c.select([self.disk], self.root['name']), self.spec)
+        with patch.object(c, 'holders', return_value={'253:0'}):
+            c.check_holders(sibling, False)
+        with patch.object(c, 'holders', return_value={'253:0', '253:1'}):
+            with self.assertRaises(ValueError):
+                c.check_holders(sibling, False)
+
+    def test_mapper_limits(self):
+        sibling, mapper = self.add_luks()
+        for path in ('/', '/boot', '/boot/efi', '[SWAP]', '/usr', '/media-other'):
+            mapper['mountpoints'] = [path]
+            with self.assertRaises(ValueError):
+                c.select([self.disk], self.root['name'])
+        mapper['mountpoints'] = [None]
+        self.esp.update(parttype=c.BIOS, fstype=None)
+        with self.assertRaises(ValueError):
+            c.select([self.disk], self.root['name'])
+
+    def test_desktop_mounts(self):
+        c.check_mounts('/ 8:1\n/share 0:44\n/scratch 0:45\n/home/.snap 8:9', '8:1')
+        for path in ('/boot 8:3', '/usr 8:4', '/share 8:1', '/scratch-other 8:6'):
+            with self.assertRaises(ValueError):
+                c.check_mounts(path, '8:1')
+
     def test_device(self):
         for name in ('/dev/sdb', '/dev/sdb1', 'sdb2', '/dev/sdb2 -o rw'):
             with self.assertRaises(ValueError):
