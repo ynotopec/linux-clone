@@ -127,7 +127,7 @@ def checked(name):
 # Only trust a same-device bind if its contents are explicitly excluded:
 # rsync -x alone does not stop at these mount points.
 SKIPPED = tuple('/' + item[:-2] for item in EXCLUDE if item.endswith('/*') and '*' not in item[:-2])
-EXTERNAL = ('/share', '/scratch', '/var/cache', '/var/log', '/snap')
+SYSTEM = ('/boot', '/usr', '/etc', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32', '/opt', '/var/lib', '/var/spool')
 
 
 def check_mounts(listing, source):
@@ -136,9 +136,9 @@ def check_mounts(listing, source):
         path, device = row.rsplit(None, 1)
         if path == '/' or any(path == p or path.startswith(p + '/') for p in SKIPPED):
             continue
-        if device != source and any(path == p or path.startswith(p + '/') for p in EXTERNAL):
-            continue
-        blocked.add(path)
+        if device == source or path == '/var' or any(
+                path == p or path.startswith(p + '/') for p in SYSTEM):
+            blocked.add(path)
     if blocked:
         raise ValueError('Montages source non pris en charge : ' + ', '.join(sorted(blocked)))
 

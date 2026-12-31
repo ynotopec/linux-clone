@@ -76,6 +76,12 @@ class Clone(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'non pris en charge'):
                 c.check_mounts(path, '8:1')
 
+    def test_rsync_handles_unlisted_data_mount(self):
+        c.check_mounts('/data 259:6\n/archive 8:3', '259:5')
+        for path in ('/data 259:5', '/var 8:4', '/usr/local 259:6', '/boot 259:5'):
+            with self.assertRaises(ValueError):
+                c.check_mounts(path, '259:5')
+
     def test_quiet_desktop(self):
         import io
         listing = ('/ 259:5\n/dev 0:1\n/proc 0:2\n/proc 0:2\n/sys/kernel 0:3\n'
