@@ -19,7 +19,7 @@ MARK = '.linux-clone-id'
 EXCLUDE = ('dev/* proc/* sys/* run/* tmp/* var/tmp/* mnt/* media/* home/* root/* '
            'boot/efi/* boot/grub/* boot/initrd.img-* etc/fstab etc/machine-id '
            'var/lib/dbus/machine-id etc/ssh/ssh_host_* etc/NetworkManager/system-connections/* '
-           'var/log/journal/* var/lib/initramfs-tools/* var/lib/upower/history-* overlay/* '
+           'var/log/journal/* var/lib/initramfs-tools/* var/lib/upower/* overlay/* '
            'opt/teamviewer*/config/global.conf lost+found swapfile swap.img ' + MARK).split()
 
 
@@ -124,22 +124,23 @@ def checked(name):
     return spec
 
 
-IGNORABLE = ('home', 'root', 'media', 'mnt', 'tmp', 'run', 'snap', 'proc', 'sys', 'dev',
-             'share', 'scratch', 'var/cache', 'var/log', 'var/tmp')
+# Only trust a same-device bind if its contents are explicitly excluded:
+# rsync -x alone does not stop at these mount points.
+SKIPPED = tuple('/' + item[:-2] for item in EXCLUDE if item.endswith('/*') and '*' not in item[:-2])
+EXTERNAL = ('/share', '/scratch', '/var/cache', '/var/log', '/snap')
 
 
 def check_mounts(listing, source):
+    blocked = set()
     for row in listing.splitlines():
         path, device = row.rsplit(None, 1)
-        if path in ('/', '/boot/efi'):
+        if path == '/' or any(path == p or path.startswith(p + '/') for p in SKIPPED):
             continue
-        parts = path.strip('/').split('/')
-        if device == source:
-            continue  # bind ou sous-arborescence du système de fichiers racine : géré par rsync -x
-        if parts[0] in IGNORABLE or '/'.join(parts[:2]) in IGNORABLE:
-            print(f'{path} : volume distinct hors arborescence clonée, ignoré')
+        if device != source and any(path == p or path.startswith(p + '/') for p in EXTERNAL):
             continue
-        raise ValueError(f'Montage source non pris en charge : {path}')
+        blocked.add(path)
+    if blocked:
+        raise ValueError('Montages source non pris en charge : ' + ', '.join(sorted(blocked)))
 
 
 @contextmanager
@@ -456,4 +457,4 @@ if __name__ == '__main__':
     try:
         main()
     except (ValueError, OSError, sp.CalledProcessError, EOFError, KeyboardInterrupt) as exc:
-        sys.exit(f'Arrêt : {exc or "interruption"}. Aucun succès présumé.')
+        sys.exit(f'Arrêt : {exc or "interruption"}.')

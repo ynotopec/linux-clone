@@ -70,10 +70,28 @@ class Clone(unittest.TestCase):
         listing = (f'/ 259:2\n/share 259:6\n/scratch 259:7\n/home/.snap 8:46\n'
                    f'/var/cache/lxc/download 0:47\n/boot/efi 8:2')
         c.check_mounts(listing, '259:2')
-        c.check_mounts('/share 259:2', '259:2')  # bind du système de fichiers racine : copié par rsync -x
+        with self.assertRaises(ValueError):
+            c.check_mounts('/share 259:2', '259:2')
         for path in ('/boot 259:3', '/usr 259:4', '/etc/bind 259:5', '/var/lib/docker 8:48'):
             with self.assertRaisesRegex(ValueError, 'non pris en charge'):
                 c.check_mounts(path, '8:1')
+
+    def test_quiet_desktop(self):
+        import io
+        listing = ('/ 259:5\n/dev 0:1\n/proc 0:2\n/proc 0:2\n/sys/kernel 0:3\n'
+                   '/run/media/user/data 8:5\n/snap/core/1 7:2\n/var/cache/lxc/download 0:4\n'
+                   '/var/lib/upower 0:5\n/share 259:6\n/scratch 259:8')
+        with patch('sys.stdout', new_callable=io.StringIO) as out:
+            c.check_mounts(listing, '259:5')
+            c.check_mounts('/var/lib/upower 259:5', '259:5')
+        self.assertEqual(out.getvalue(), '')
+
+    def test_all_blockers(self):
+        with self.assertRaises(ValueError) as error:
+            c.check_mounts('/usr 259:4\n/usr 259:4\n/var/lib/upower-old 0:6\n/etc 259:5', '259:5')
+        self.assertEqual(str(error.exception).count('/usr'), 1)
+        for path in ('/var/lib/upower-old', '/etc'):
+            self.assertIn(path, str(error.exception))
 
     def legacy(self):
         self.root.update(partlabel='OS', label='OS250925_abc')
@@ -173,7 +191,8 @@ class Clone(unittest.TestCase):
 
     def test_rsync(self):
         src = self.dst.parent / 'src'
-        for path in ('etc/ssh/ssh_host_rsa_key', 'etc/fstab', 'home/a', 'root/b', 'etc/machine-id', 'usr/file'):
+        for path in ('etc/ssh/ssh_host_rsa_key', 'etc/fstab', 'home/a', 'root/b', 'etc/machine-id',
+                     'var/lib/upower/state', 'usr/file'):
             (src / path).parent.mkdir(exist_ok=True, parents=True)
             (src / path).write_text('test')
         (self.dst / 'obsolete').touch()
