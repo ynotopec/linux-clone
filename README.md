@@ -25,7 +25,7 @@ Remplacer `/dev/sdb2` par la partition racine de destination, jamais le disque. 
 
 ## Actualiser un clone sans reformater
 
-Sur la branche `python`, commencer par `sudo ./clone-os.sh plan /dev/sdb2` (adapter la partition). Le plan ne crée aucun marqueur. `sudo ./clone-os.sh run /dev/sdb2` refait ces contrôles puis demande une phrase exacte :
+Sur la branche `python`, commencer par `sudo ./clone-os.sh plan /dev/sdb2` (adapter la partition). Le plan ne crée aucun marqueur. Si la racine est reconnue mais que la disposition de l’ESP est inattendue, `plan` liste les entrées concernées et poursuit la simulation pour vérifier aussi la place disponible. `run` refuse toujours la reprise dans ce cas. `sudo ./clone-os.sh run /dev/sdb2` refait ces contrôles puis demande une phrase exacte :
 
 - `ADOPTER` pour reprendre un clone Bash non vide : `PARTLABEL=OS`, label `OSyymmdd_xxx` avec date valide et début de l’UUID, `etc/fstab` du clone identifiant sa racine et, si présente, sa propre ESP par UUID ou PARTUUID. Pas de `/boot` séparé. Sur une ESP non marquée, seuls `EFI/BOOT` et les répertoires historiques `old-YYYY-MM` sont admis. Sauvegarder la cible et vérifier qu’elle est bien dédiée : ces indices ne prouvent pas la provenance du clone.
 - `ACTUALISER` pour une cible déjà marquée. Les marqueurs lient les volumes à la racine, pas au succès de la dernière copie. Après un échec, vérifier le plan avant de réessayer.

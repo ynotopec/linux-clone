@@ -113,7 +113,7 @@ class Clone(unittest.TestCase):
         with patch.object(c, 'mounted', return_value=nullcontext(fat)):
             self.assertEqual(c.inspect_target(self.dst, self.spec, fat), ('legacy', 'legacy'))
             (fat / 'EFI/Microsoft').mkdir()
-            with self.assertRaisesRegex(ValueError, 'partagée'):
+            with self.assertRaisesRegex(ValueError, 'EFI/Microsoft'):
                 c.inspect_target(self.dst, self.spec, fat)
         for field, value in [('partlabel', 'DATA'), ('label', 'OS250925_def'), ('label', 'OS251332_abc')]:
             self.assertFalse(c.legacy_label(dict(self.root, **{field: value})))
@@ -121,6 +121,23 @@ class Clone(unittest.TestCase):
             (self.dst / 'etc/fstab').write_text(c.fstab(self.root, self.esp).replace(part['uuid'], 'bad'))
             with self.assertRaisesRegex(ValueError, 'fstab'):
                 c.inspect_target(self.dst, self.spec, fat)
+
+    def test_plan_reports_esp_and_space(self):
+        fat = self.legacy()
+        (fat / 'EFI/vendor').mkdir()
+        (fat / 'EFI/other').mkdir()
+        def mount(device, path, options):
+            self.assertTrue(options.startswith('ro'))
+            return nullcontext(fat if device == self.esp['name'] else self.dst)
+        with (patch.object(c, 'checked', return_value=self.spec), patch.object(c, 'mounted', side_effect=mount),
+              patch.object(c, 'run') as command, patch.object(c, 'preview', side_effect=ValueError('Espace insuffisant')),
+              self.assertRaises(ValueError) as err):
+            c.execute('plan', self.root['name'], self.dst)
+        for message in ('EFI/vendor', 'EFI/other', 'Espace insuffisant'):
+            self.assertIn(message, str(err.exception))
+        command.assert_called_once_with('e2fsck', '-fn', self.root['name'])
+        for path in (fat, self.dst):
+            self.assertFalse((path / c.MARK).exists())
 
     def test_legacy_update(self):
         fat = self.legacy()

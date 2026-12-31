@@ -270,13 +270,18 @@ def legacy_fstab(dst, root, esp):
 
 def legacy_esp(fat):
     # The Bash script archived EFI/BOOT under old-YYYY-MM before reinstalling GRUB.
+    unexpected = []
     for entry in fat.iterdir():
-        require(entry.is_dir() and not entry.is_symlink() and
-                (entry.name.upper() == 'EFI' or re.fullmatch(r'old-[0-9]{4}-[0-9]{2}', entry.name)),
-                'ESP non dédiée ou inconnue : reprise refusée')
-        if entry.name.upper() == 'EFI':
-            require(all(p.name.upper() == 'BOOT' and p.is_dir() and not p.is_symlink()
-                        for p in entry.iterdir()), 'ESP partagée : reprise refusée')
+        if entry.is_symlink() or not entry.is_dir():
+            unexpected.append(entry.name)
+        elif entry.name.upper() == 'EFI':
+            unexpected.extend(str(p.relative_to(fat)) for p in entry.iterdir()
+                              if p.name.upper() != 'BOOT' or p.is_symlink() or not p.is_dir())
+        elif not re.fullmatch(r'old-[0-9]{4}-[0-9]{2}', entry.name):
+            unexpected.append(entry.name)
+    if unexpected:
+        raise ValueError('ESP : entrées non reconnues : ' + ', '.join(map(repr, sorted(unexpected)))
+                         + ' ; démarrage partagé possible, reprise bloquée')
 
 
 def owned(dst, uid, legacy_check=None):
@@ -292,7 +297,7 @@ def owned(dst, uid, legacy_check=None):
     return 'legacy'
 
 
-def inspect_target(dst, spec, esp_path):
+def inspect_target(dst, spec, esp_path, issues=None):
     _, root, esp, _ = spec
     uid = root['uuid']
     def validate(path):
@@ -301,8 +306,13 @@ def inspect_target(dst, spec, esp_path):
     esp_state = None
     if esp:
         with mounted(esp['name'], esp_path, 'ro') as fat:
-            esp_state = owned(fat, uid, legacy_esp if state == 'legacy' else None)
-            require(shutil.disk_usage(fat).free >= 32 * 2**20, 'ESP trop pleine')
+            try:
+                esp_state = owned(fat, uid, legacy_esp if state == 'legacy' else None)
+                require(shutil.disk_usage(fat).free >= 32 * 2**20, 'ESP trop pleine')
+            except ValueError as exc:
+                if issues is None:
+                    raise
+                issues.append(str(exc))
     return state, esp_state
 
 
@@ -316,7 +326,13 @@ def execute(mode, name, dst):
         print('Topologie compatible. Espace et contenu à contrôler avec plan.')
         return
     print('Contrôle ext4 en lecture seule…', flush=True)
-    run('e2fsck', '-fn', name)
+    try:
+        run('e2fsck', '-fn', name)
+    except sp.CalledProcessError as exc:
+        if exc.returncode == 4:
+            raise ValueError(f'{name} : erreurs ext4 non corrigées ou journal à rejouer. '
+                             'Vérifier hors montage après sauvegarde ; aucune réparation automatique') from exc
+        raise
     args = sync_args('/', dst)
     with mounted(name, dst, 'ro,noload,nodev,nosuid,noexec'):
         if mode == 'verify':
@@ -324,7 +340,8 @@ def execute(mode, name, dst):
             verify(dst, spec)
             print('Contrôles statiques réussis. Démarrage non testé.')
             return
-        states = inspect_target(dst, spec, dst.parent / 'esp')
+        issues = [] if mode == 'plan' else None
+        states = inspect_target(dst, spec, dst.parent / 'esp', issues)
         state = states[0]
         print({'legacy': 'Reprise d’un ancien clone Bash : fstab et amorçage seront remplacés.',
                'managed': 'Mise à jour du clone existant.', 'empty': 'Nouveau clone.'}[state])
@@ -332,7 +349,14 @@ def execute(mode, name, dst):
         if new_label:
             print('LABEL après vérification : ' + new_label)
         print('Simulation rsync…' if mode == 'plan' else '[1/4] Simulation rsync…', flush=True)
-        preview(args, dst)
+        try:
+            preview(args, dst)
+        except ValueError as exc:
+            if issues is None:
+                raise
+            issues.append(str(exc))
+        if issues:
+            raise ValueError('Plan bloqué :\n- ' + '\n- '.join(issues))
     if mode == 'plan':
         return
     require(platform.machine() == 'x86_64', 'Installation GRUB réservée à x86_64')
